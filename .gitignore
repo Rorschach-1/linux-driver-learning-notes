@@ -1,0 +1,26 @@
+# 编译产生的文件
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+*.order
+*.symvers
+*.d
+*.tmp
+*.log
+
+# 编译目录
+.tmp_versions/
+modules.order
+Module.symvers
+
+# VSCode 配置（可选，如果不想上传 VSCode 配置）
+.vscode/
+
+# 工作区文件
+*.code-workspace
+
+# 编译输出目录
+.dist/
