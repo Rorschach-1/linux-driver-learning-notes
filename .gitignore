@@ -1,3 +1,6 @@
+#可执行文件
+*App
+
 # 编译产生的文件
 *.o
 *.ko
@@ -16,7 +19,7 @@
 modules.order
 Module.symvers
 
-# VSCode 配置（可选，如果不想上传 VSCode 配置）
+# VSCode 配置
 .vscode/
 
 # 工作区文件
