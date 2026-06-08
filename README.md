@@ -1,4 +1,4 @@
-# Linux 驱动学习笔记
+# Linux 驱动学习笔记 -- by Google Antigravity
 
 基于正点原子 I.MX6ULL 阿尔法开发板的 Linux 驱动例程学习笔记。
 
@@ -21,6 +21,15 @@
 | 11_key | 按键输入驱动 | 学习 GPIO 输入配置、引脚状态读取以及简单按键轮询检测 | ✅ 已完成 |
 | 12_timer | 内核定时器驱动 | 学习内核软件定时器结构、HZ/jiffies 时间机制、ioctl 控制指令下发 | ✅ 已完成 |
 | 13_irq | 中断及消抖驱动 | 学习硬件中断申请注册(request_irq)与释放，配合内核定时器实现中断消抖 | ✅ 已完成 |
+| 14_blockio | 阻塞IO驱动 | 学习等待队列(wait_queue)实现阻塞IO，进程在无数据时休眠，有数据时被唤醒，对比非阻塞轮询效率优势 | ✅ 已完成 |
+| 15_noblockio | 非阻塞IO驱动 | 学习 O_NONBLOCK 标志、poll/select 多路复用、驱动 .poll 接口实现、poll_wait 注册机制与 POLLIN 事件掩码 | ✅ 已完成 |
+| 16_asyncnoti | 异步通知驱动 | 学习异步通知（fasync + SIGIO 信号）机制，包括应用层信号注册、文件属主设置、FASYNC标志启用，以及驱动层异步队列与信号发送 | ✅ 已完成 |
+| 17_platform | Platform设备驱动 | 学习 Linux 平台总线（Platform Bus）模型，掌握设备资源（platform_device）与驱动逻辑（platform_driver）匹配与解耦机制，利用 platform_get_resource 获取资源 | ✅ 已完成 |
+| 18_dtsplatform | 设备树Platform驱动 | 学习设备树环境下 Platform 驱动匹配机制（.of_match_table 兼容性字符串匹配），并结合 Linux GPIO 子系统 API 简化引脚申请与控制 | ✅ 已完成 |
+| 19_miscbeep | MISC设备驱动 | 学习 Linux MISC 杂项设备驱动框架，使用 struct miscdevice 简化字符设备注册流程（共享主设备号 10 并自动创建设备节点） | ✅ 已完成 |
+| 20_input | input子系统驱动 | 学习 Linux 输入子系统（Input Subsystem）框架，利用 struct input_dev 注册输入设备并配置键值，使用 input_report_key 和 input_sync 上报事件 | ✅ 已完成 |
+| 21_iic | I2C设备驱动 | 学习 Linux I2C 总线子系统框架，注册 i2c_driver 驱动，掌握使用 i2c_transfer 与 i2c_msg 读写从机寄存器，实现 AP3216C 传感器数据采集 | ✅ 已完成 |
+| 22_spi | SPI设备驱动 | 学习 Linux SPI 总线子系统框架，注册 spi_driver 驱动，利用 spi_transfer 与 spi_message 读写从机寄存器，采集并解析 ICM20608 六轴运动数据 | ✅ 已完成 |
 
 ## 学习环境
 
