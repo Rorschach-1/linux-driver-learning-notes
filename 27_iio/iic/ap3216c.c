@@ -1,15 +1,49 @@
-/***************************************************************
-Copyright © ALIENTEK Co., Ltd. 1998-2029. All rights reserved.
-文件名		: ap3216c.c
-作者	  	: 正点原子Linux团队
-版本	   	: V1.0
-描述	   	: AP3216C驱动程序
-其他	   	: 无
-论坛 	   	: www.openedv.com
-日志	   	: 初版V1.0 2021/03/19 正点原子Linux团队创建
-			 V1.1 2021/03/19
-			 使用regmap来访问寄存器	
-***************************************************************/
+/*
+ * ============================================================================
+ * 【27_iio/iic/ap3216c.c —— Linux IIO 子系统驱动实验（直接模式）】
+ * ============================================================================
+ *
+ * 一、什么是 IIO 子系统？
+ * ──────────────────────────────────────
+ *   IIO (Industrial I/O) 是 Linux 内核专为 ADC、DAC、传感器（陀螺仪、加速度计、气压计、光敏等）
+ *   设计的驱动框架。
+ *   在传统的字符设备驱动中，我们通过自定义的 read/write 接口或 ioctl 向应用层传送传感器原始值，
+ *   但这种做法缺乏统一的标准。IIO 子系统的核心价值在于：
+ *   - 统一接口：自动在 `/sys/bus/iio/devices/iio:deviceX/` 目录下生成标准属性文件（如 `in_intensity_both_raw`），
+ *     用户空间只需通过文件读写即可操作传感器，省去了为每个设备编写自定义应用软件的麻烦。
+ *   - 强大的缓冲与触发机制：支持环形缓冲区 (Ring Buffer) 和硬件/软件触发器 (Trigger)，可实现传感器高频连续采集。
+ *
+ * 二、IIO 核心数据结构与流程
+ * ──────────────────────────────────────
+ *   1) 🔑 struct iio_dev (IIO 设备结构体)
+ *      - 代表一个 IIO 物理设备实例。
+ *      - 主要成员：
+ *        - `modes`：设备工作模式，如 `INDIO_DIRECT_MODE` (直接读取 sysfs 文件模式)。
+ *        - `channels`：通道规格数组，描述每个测得的数据通道。
+ *        - `num_channels`：通道数量。
+ *        - `info`：包含底层读取/写入硬件物理值的回调函数（如 `read_raw` / `write_raw`）。
+ *      - 分配方法：`devm_iio_device_alloc`。
+ *      - 注册/注销：`iio_device_register` / `iio_device_unregister`。
+ *
+ *   2) 🔑 struct iio_chan_spec (IIO 通道配置结构体)
+ *      - 描述传感器的一个特定物理测量通道。例如本实验中，AP3216C 分别有：环境光(ALS)通道、接近(PS)通道和红外(IR)通道。
+ *      - 主要成员：
+ *        - `type`：通道测量类型，如 `IIO_INTENSITY` (光强)、`IIO_PROXIMITY` (接近度/距离)。
+ *        - `address`：寄存器起始地址（方便在 `read_raw` 中获取）。
+ *        - `info_mask_separate`：指定该通道独占的属性掩码。例如 `BIT(IIO_CHAN_INFO_RAW)` 表示生成 `_raw` 原始值文件；
+ *          `BIT(IIO_CHAN_INFO_SCALE)` 表示生成 `_scale` 比例系数因子文件。
+ *        - `scan_type`：缓冲模式下，通道数据在内存中的存储格式 (数据符号、真实位数、对齐大小、大小端)。
+ *
+ *   3) 🔑 read_raw 回调函数 (读取物理寄存器)
+ *      - 当用户读取对应的 sysfs 文件（如 `cat in_intensity_both_raw`）时被调用。
+ *      - 驱动在此函数中通过 I2C 接口读取传感器物理值，写入传出参数 `*val` 和 `*val2`。
+ *      - 函数返回值决定了数据的格式：
+ *        - `IIO_VAL_INT`：表示数据为普通整型，直接由 `*val` 传回。
+ *        - `IIO_VAL_INT_PLUS_MICRO`：整型加微型小数，实际值 = `val + val2 / 1000000`。
+ *
+ * ============================================================================
+ */
+
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <linux/delay.h>
@@ -28,8 +62,8 @@ Copyright © ALIENTEK Co., Ltd. 1998-2029. All rights reserved.
 #include <asm/uaccess.h>
 #include <asm/io.h>
 #include <linux/regmap.h>
-#include <linux/iio/iio.h>
-#include <linux/iio/sysfs.h>
+#include <linux/iio/iio.h>			/* 🔑 IIO 核心头文件 */
+#include <linux/iio/sysfs.h>		/* IIO sysfs 文件系统支持 */
 #include <linux/iio/trigger_consumer.h>
 #include <linux/iio/buffer.h>
 #include <linux/iio/triggered_buffer.h>
@@ -40,82 +74,83 @@ Copyright © ALIENTEK Co., Ltd. 1998-2029. All rights reserved.
 #define AP3216C_NAME			"ap3216c"
 
 /* 
- * AP3216C的扫描元素，1路ALS(环境关)，1路PS(距离传感器)，1路IR
+ * AP3216C 扫描元素索引枚举
  */
 enum inv_icm20608_scan {
-	AP3216C_ALS,
-	AP3216C_PS,
-	AP3216C_IR,
+	AP3216C_ALS,	/* 环境光 */
+	AP3216C_PS,		/* 接近传感器 */
+	AP3216C_IR,		/* 红外光 */
 };
 
 /* 
- * ap3216c环境光传感器分辨率,扩大1000000倍,
- * 量程依次为0～20661，0～5162，0～1291，0～323。单位：lux
+ * ap3216c 环境光传感器量程分辨率比例因子（已扩大 1000000 倍，即微量单位）
+ * 量程依次为：0～20661，0～5162，0～1291，0～323 lux。
  */
 static const int als_scale_ap3216c[] = {315000, 78800, 19700, 4900};
 
 struct ap3216c_dev {
-	struct i2c_client *client;	/* i2c 设备 */
+	struct i2c_client *client;			/* I2C 客户端 */
 	struct regmap *regmap;				/* regmap */
-	struct regmap_config regmap_config;	
-	struct mutex lock;
-	struct iio_trigger  *trig;
+	struct regmap_config regmap_config;	/* regmap 配置 */
+	struct mutex lock;					/* 互斥锁，保护并发读写 */
+	struct iio_trigger  *trig;			/* 触发器 */
 };
 
 /*
- * ap3216c通道，1路ALS(环境关)，1路PS(距离传感器)，1路IR
+ * 🔑 AP3216C 通道配置数组
+ * 描述了 1 路环境光 (ALS)、1 路距离传感器 (PS) 和 1 路红外光 (IR)。
  */
 static const struct iio_chan_spec ap3216c_channels[] = {
-	/* ALS通道 */
+	/* 1. 环境光 (ALS) 通道 */
 	{
-		.type = IIO_INTENSITY,
-		.modified = 1,
-		.channel2 = IIO_MOD_LIGHT_BOTH,
-		.address = AP3216C_ALSDATALOW,
-		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
-			BIT(IIO_CHAN_INFO_SCALE),
-		.scan_index = AP3216C_ALS,
+		.type = IIO_INTENSITY,					/* 通道类型：光强 */
+		.modified = 1,							/* 启用修饰符 */
+		.channel2 = IIO_MOD_LIGHT_BOTH,			/* 修饰符类型：可见光 + 红外光 */
+		.address = AP3216C_ALSDATALOW,			/* ALS 数据寄存器低字节首地址 */
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |		/* 🔑 生成独立属性 raw 接口 */
+			BIT(IIO_CHAN_INFO_SCALE),						/* 🔑 生成独立属性 scale 接口 */
+		.scan_index = AP3216C_ALS,				/* 扫描索引 */
+		.scan_type = {							/* 缓冲数据存储格式 */
+			.sign = 'u',						/* 无符号数 */
+			.realbits = 16,						/* 真实数据占 16 位 */
+			.storagebits = 16,					/* 内存存储占 16 位 */
+			.endianness = IIO_LE,				/* 小端序 */
+		},
+	},
+
+	/* 2. 距离/接近 (PS) 通道 */
+	{
+		.type = IIO_PROXIMITY,					/* 通道类型：接近度 */
+		.address = AP3216C_PSDATALOW,			/* PS 数据寄存器低字节首地址 */
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		/* 仅生成 raw 接口（不设比例系数） */
+		.scan_index = AP3216C_PS,				/* 扫描索引 */
 		.scan_type = {
 			.sign = 'u',
-			.realbits = 16,
-			.storagebits = 16,
+			.realbits = 10,						/* 距离传感器为 10 位有效数据 */
+			.storagebits = 16,					/* 存储扩展至 16 位 */
 			.endianness = IIO_LE,
 		},
 	},
 
-	/* PS通道 */
+	/* 3. 红外光 (IR) 通道 */
 	{
-		.type = IIO_PROXIMITY,
-		.address = AP3216C_PSDATALOW,
-		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
-		.scan_index = AP3216C_PS,
+		.type = IIO_INTENSITY,					/* 通道类型：光强 */
+		.modified = 1,							/* 启用修饰符 */
+		.channel2 = IIO_MOD_LIGHT_IR,			/* 修饰符类型：红外光 */
+		.address = AP3216C_IRDATALOW,			/* IR 数据寄存器低字节首地址 */
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		/* 仅生成 raw 接口 */
+		.scan_index = AP3216C_IR,				/* 扫描索引 */
 		.scan_type = {
 			.sign = 'u',
-			.realbits = 10,
-			.storagebits = 16,
-			.endianness = IIO_LE,
-		},
-	},
-
-	/* IR通道 */
-	{
-		.type = IIO_INTENSITY,
-		.modified = 1,
-		.channel2 = IIO_MOD_LIGHT_IR,
-		.address = AP3216C_IRDATALOW,
-		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
-		.scan_index = AP3216C_IR,
-		.scan_type = {
-			.sign = 'u',
-			.realbits = 10,
-			.storagebits = 16,
+			.realbits = 10,						/* 10 位有效数据 */
+			.storagebits = 16,					/* 存储 16 位 */
 			.endianness = IIO_LE,
 		},
 	},
 };
 
 /*
- * 扫描掩码，两种情况，全启动0X111，或者都不启动0X0
+ * 扫描掩码，规定哪些通道在缓存使能时可以被采集
  */
 static const unsigned long ap3216c_scan_masks[] = {
 	BIT(AP3216C_ALS)
@@ -125,10 +160,7 @@ static const unsigned long ap3216c_scan_masks[] = {
 };
 
 /*
- * @description	: 读取ap3216c指定寄存器值，读取一个寄存器
- * @param - dev:  ap3216c设备
- * @param - reg:  要读取的寄存器
- * @return 	  :   读取到的寄存器值
+ * @description	: 读取 ap3216c 指定寄存器值
  */
 static unsigned char ap3216c_read_reg(struct ap3216c_dev *dev, u8 reg)
 {
@@ -140,11 +172,7 @@ static unsigned char ap3216c_read_reg(struct ap3216c_dev *dev, u8 reg)
 }
 
 /*
- * @description	: 向ap3216c指定寄存器写入指定的值，写一个寄存器
- * @param - dev:  ap3216c设备
- * @param - reg:  要写的寄存器
- * @param - data: 要写入的值
- * @return   :    无
+ * @description	: 向 ap3216c 指定寄存器写入值
  */
 static void ap3216c_write_reg(struct ap3216c_dev *dev, u8 reg, u8 data)
 {
@@ -152,29 +180,25 @@ static void ap3216c_write_reg(struct ap3216c_dev *dev, u8 reg, u8 data)
 }
 
 /*
- * @description		: 初始化AP3216C
- * @param - dev 	: 要初始化的ap3216c设备
- * @return 			: 0 成功;其他 失败
+ * @description		: 初始化 AP3216C 内部寄存器
  */
 static int ap3216c_reginit(struct ap3216c_dev *dev)
 {
-	/* 初始化AP3216C */
-	ap3216c_write_reg(dev, AP3216C_SYSTEMCONG, 0x04);		/* 复位AP3216C 			*/
-	mdelay(50);												/* AP3216C复位最少10ms 	*/
-	ap3216c_write_reg(dev, AP3216C_SYSTEMCONG, 0X03);		/* 开启ALS、PS+IR 		*/
-	ap3216c_write_reg(dev, AP3216C_ALSCONFIG, 0X00);		/* ALS单次转换触发，量程为0～20661 lux */
-	ap3216c_write_reg(dev, AP3216C_PSLEDCONFIG, 0X13);		/* IR LED 1脉冲，驱动电流100%*/
+	ap3216c_write_reg(dev, AP3216C_SYSTEMCONG, 0x04);		/* 硬件系统复位指令 */
+	mdelay(50);												/* 延迟等待复位完成 */
+	ap3216c_write_reg(dev, AP3216C_SYSTEMCONG, 0X03);		/* 开启 ALS + PS + IR */
+	ap3216c_write_reg(dev, AP3216C_ALSCONFIG, 0X00);		/* ALS 转换触发设置，默认量程 0～20661 lux */
+	ap3216c_write_reg(dev, AP3216C_PSLEDCONFIG, 0X13);		/* PS 红外驱动脉冲设置为 1 脉冲，100% 电流 */
 
 	return 0;
 }
 
 /*
-  * @description  	: 读取AP3216C传感器数
-  * @param - dev	: ap3216c设备 
-  * @param - reg  	: 要读取的通道寄存器首地址。
-  * @param - chann2 : 需要读取的通道，比如ALS，IR。
-  * @param - val  	: 保存读取到的值。
-  * @return			: 0，成功；其他值，错误
+  * @description  	: 读取 ALS 与 IR 传感器的原始物理数据
+  * @param - dev	: ap3216c 设备结构体
+  * @param - reg  	: 通道寄存器基地址
+  * @param - chann2 : 光敏修饰子类型 (IIO_MOD_LIGHT_BOTH 或 IIO_MOD_LIGHT_IR)
+  * @param - val  	: 返回的原始数据整型值
   */
 static int ap3216c_read_alsir_data(struct ap3216c_dev *dev, int reg,
 				   int chann2, int *val)
@@ -183,11 +207,11 @@ static int ap3216c_read_alsir_data(struct ap3216c_dev *dev, int reg,
 	unsigned char data[2];
 
 	switch (chann2) {
-	case IIO_MOD_LIGHT_BOTH:	/* 读取ALS数据 */
+	case IIO_MOD_LIGHT_BOTH:	/* 读取 ALS 数据（16 位全长） */
 		ret = regmap_bulk_read(dev->regmap, reg, data, 2);
 		*val = ((int)data[1] << 8) | data[0];   
 		break;
-	case IIO_MOD_LIGHT_IR:		/* 读取IR数据 */
+	case IIO_MOD_LIGHT_IR:		/* 读取 IR 数据（低 2 位在 data[0] 的 bit[1:0]，高 8 位在 data[1]） */
 		ret = regmap_bulk_read(dev->regmap, reg, data, 2);
 		*val = ((int)data[1] << 2) | (data[0] & 0X03); 
 		break;
@@ -202,12 +226,9 @@ static int ap3216c_read_alsir_data(struct ap3216c_dev *dev, int reg,
 		
 	return IIO_VAL_INT;
 }
+
 /*
-  * @description  	: 设置AP3216C的ALS量程(分辨率)
-  * @param - dev	: ap3216c设备
-  * @param - val   	: 量程(分辨率值)。
-  * @param - chann2 : 需要设置的通道。
-  * @return			: 0，成功；其他值，错误
+  * @description  	: 设置 ALS 环境光的量程因子
   */
 static int ap3216c_write_als_scale(struct ap3216c_dev *dev, int chann2, int val)
 {
@@ -215,7 +236,7 @@ static int ap3216c_write_als_scale(struct ap3216c_dev *dev, int chann2, int val)
 	u8 d;
 
 	switch (chann2) {
-	case IIO_MOD_LIGHT_BOTH:	/* 设置ALS分辨率 */
+	case IIO_MOD_LIGHT_BOTH:	/* 匹配量程，写入寄存器 */
 		for (i = 0; i < ARRAY_SIZE(als_scale_ap3216c); ++i) {
 			if (als_scale_ap3216c[i] == val) {
 				d = (i << 4);
@@ -232,13 +253,13 @@ static int ap3216c_write_als_scale(struct ap3216c_dev *dev, int chann2, int val)
 }
 
 /*
-  * @description     	: 读函数，当读取sysfs中的文件的时候最终此函数会执行，此函数
-  * 					：里面会从传感器里面读取各种数据，然后上传给应用。
-  * @param - indio_dev	: iio_dev
-  * @param - chan   	: 通道
-  * @param - val   		: 读取的值，如果是小数值的话，val是整数部分。
-  * @param - val2   	: 读取的值，如果是小数值的话，val2是小数部分。
-  * @return				: 0，成功；其他值，错误
+  * @description     	: 🔑 读函数，当读取 sysfs 属性文件时，内核回调此函数
+  * @param - indio_dev	: 指向当前 IIO 设备实例的指针
+  * @param - chan   	: 当前操作的通道规格说明
+  * @param - val   		: 返回的值（整数部分）
+  * @param - val2   	: 返回的值（小数部分，通常用于非整数返回）
+  * @param - mask   	: 对应所读属性类型的掩码（RAW/SCALE）
+  * @return				: 返回值类型标识，如 IIO_VAL_INT
   */
 static int ap3216c_read_raw(struct iio_dev *indio_dev,
 			   struct iio_chan_spec const *chan,
@@ -250,32 +271,34 @@ static int ap3216c_read_raw(struct iio_dev *indio_dev,
 	struct ap3216c_dev *dev = iio_priv(indio_dev);
 
 	switch (mask) {
-	case IIO_CHAN_INFO_RAW:								/* 读取ICM20608加速度计、陀螺仪、温度传感器原始值 */
-		mutex_lock(&dev->lock);								/* 上锁 			*/
+	case IIO_CHAN_INFO_RAW:		/* 读取通道原始值 */
+		mutex_lock(&dev->lock);
 		switch (chan->type) {
-		case IIO_INTENSITY:
-			ret = ap3216c_read_alsir_data(dev, chan->address, chan->channel2, val); /* 读取ALS */
-			break;				/* 值为val */
-		case IIO_PROXIMITY:
+		case IIO_INTENSITY:		/* 光强通道（ALS 或 IR） */
+			ret = ap3216c_read_alsir_data(dev, chan->address, chan->channel2, val);
+			break;
+		case IIO_PROXIMITY:		/* 接近通道（PS 距离传感器，10位） */
 			ret = regmap_bulk_read(dev->regmap, chan->address, data, 2);
 			*val = ((int)(data[1] & 0X3F) << 4) | (data[0] & 0X0F);  
-			ret = IIO_VAL_INT; 	/* 值为val */
+			ret = IIO_VAL_INT;
 			break;
 		default:
 			ret = -EINVAL;
 			break;
 		}
-		mutex_unlock(&dev->lock);							/* 释放锁 			*/
+		mutex_unlock(&dev->lock);
 		return ret;
-	case IIO_CHAN_INFO_SCALE:
+		
+	case IIO_CHAN_INFO_SCALE:	/* 读取量程缩放比例 */
 		switch (chan->type) {
-		case IIO_INTENSITY:			/* ALS量程 */
+		case IIO_INTENSITY:		/* 对 ALS 环境光通道读取当前量程配置并计算比例系数 */
 			mutex_lock(&dev->lock);
 			regdata = (ap3216c_read_reg(dev, AP3216C_ALSCONFIG) & 0X30) >> 4;
 			*val  = 0;
+			/* 返回扩大 1000000 倍的小数值，实际值 = 0 + als_scale_ap3216c / 1000000 */
 			*val2 = als_scale_ap3216c[regdata];
 			mutex_unlock(&dev->lock);
-			return IIO_VAL_INT_PLUS_MICRO;	/* 值为val+val2/1000000 */
+			return IIO_VAL_INT_PLUS_MICRO;	
 		default:
 			return -EINVAL;
 		}
@@ -287,13 +310,14 @@ static int ap3216c_read_raw(struct iio_dev *indio_dev,
 	return ret;
 }
 
- /* @description     	: 写函数，当向sysfs中的文件写数据的时候最终此函数会执行，一般在此函数
-  * 					：里面设置传感器，比如量程等。
-  * @param - indio_dev	: iio_dev
-  * @param - chan   	: 通道
-  * @param - val   		: 应用程序写入的值，如果是小数值的话，val是整数部分。
-  * @param - val2   	: 应用程序写入的值，如果是小数值的话，val2是小数部分。
-  * @return				: 0，成功；其他值，错误
+/*
+  * @description     	: 🔑 写函数，当向 sysfs 属性写值时被触发（如设置量程）
+  * @param - indio_dev	: iio_dev 指针
+  * @param - chan   	: 通道规格
+  * @param - val   		: 写入的整数部分
+  * @param - val2   	: 写入的小数部分（扩展倍数格式）
+  * @param - mask   	: 属性类型掩码
+  * @return				: 0 成功；其他负值 失败
   */
 static int ap3216c_write_raw(struct iio_dev *indio_dev,
 			    struct iio_chan_spec const *chan,
@@ -303,9 +327,9 @@ static int ap3216c_write_raw(struct iio_dev *indio_dev,
 	struct ap3216c_dev *dev = iio_priv(indio_dev);
 
 	switch (mask) {
-	case IIO_CHAN_INFO_SCALE:	/* 设置ALS量程 */
+	case IIO_CHAN_INFO_SCALE:	/* 设置 ALS 环境光通道的量程因子 */
 		switch (chan->type) {
-		case IIO_INTENSITY:		/* 设置ALS量程 */
+		case IIO_INTENSITY:
 			mutex_lock(&dev->lock);
 			ret = ap3216c_write_als_scale(dev, chan->channel2, val2);
 			mutex_unlock(&dev->lock);
@@ -325,13 +349,8 @@ static int ap3216c_write_raw(struct iio_dev *indio_dev,
 }
 
 /*
-  * @description     	: 用户空间写数据格式，比如我们在用户空间操作sysfs来设置传感器的分辨率，
-  * 					：如果分辨率带小数，那么这个小数传递到内核空间应该扩大多少倍，此函数就是
-  *						: 用来设置这个的。
-  * @param - indio_dev	: iio_dev
-  * @param - chan   	: 通道
-  * @param - mask   	: 掩码
-  * @return				: 0，成功；其他值，错误
+  * @description     	: 🔑 获取写数据小数格式，决定应用层写入的浮点数对应到内核放大的倍数
+  * @return				: IIO_VAL_INT_PLUS_MICRO 表示量程参数为微倍（放大百万倍）
   */
 static int ap3216c_write_raw_get_fmt(struct iio_dev *indio_dev,
 				 struct iio_chan_spec const *chan, long mask)
@@ -339,7 +358,7 @@ static int ap3216c_write_raw_get_fmt(struct iio_dev *indio_dev,
 	switch (mask) {
 	case IIO_CHAN_INFO_SCALE:
 		switch (chan->type) {
-		case IIO_INTENSITY:		/* 用户空间写的陀螺仪分辨率数据要乘以1000000 */
+		case IIO_INTENSITY:
 			return IIO_VAL_INT_PLUS_MICRO;
 		default:				
 			return IIO_VAL_INT_PLUS_MICRO;
@@ -352,43 +371,45 @@ static int ap3216c_write_raw_get_fmt(struct iio_dev *indio_dev,
 }
 
 /*
- * iio_info结构体变量
+ * IIO 框架设备操作函数集 (iio_info)
  */
 static const struct iio_info ap3216c_info = {
 	.read_raw		= ap3216c_read_raw,
 	.write_raw		= ap3216c_write_raw,
-	.write_raw_get_fmt = &ap3216c_write_raw_get_fmt,	/* 用户空间写数据格式 */
+	.write_raw_get_fmt = &ap3216c_write_raw_get_fmt,
 };
 
- /*
-  * @description     : i2c驱动的probe函数，当驱动与
-  *                    设备匹配以后此函数就会执行
-  * @param - client  : i2c设备
-  * @param - id      : i2c设备ID
-  * @return          : 0，成功;其他负值,失败
-  */
+/*
+ * @description     : i2c驱动的probe函数，当驱动与设备匹配以后此函数就会执行
+ * @param - client  : I2C设备指针
+ * @param - id      : 传统I2C ID匹配参数
+ * @return          : 0 成功；其他负值 失败
+ */
 static int ap3216c_probe(struct i2c_client *client, const struct i2c_device_id *id)
 {
 	int ret;
 	struct ap3216c_dev *dev;
 	struct iio_dev *indio_dev;
 
-	/*  1、申请iio_dev内存 */
+	/*  🔑 步骤 1：申请 IIO 设备对象空间，顺便为自定义的 ap3216c_dev 结构体分配空间。
+	 *     indio_dev 为 IIO 子系统管理设备对象，dev 为附加的私有自定义数据结构。
+	 */
 	indio_dev = devm_iio_device_alloc(&client->dev, sizeof(*dev));
 	if (!indio_dev)
 		return -ENOMEM;
 
-	/* 2、获取ap3216c_dev结构体地址 */
+	/* 🔑 步骤 2：通过 iio_priv 获取分配得到的自定义私有对象首地址 */
 	dev = iio_priv(indio_dev); 
 	dev->client = client;
 	
-	i2c_set_clientdata(client, indio_dev); /* 保存ap3216cdev结构体 */
+	/* 将 iio_dev 实例作为 I2C 客户端的驱动私有数据保存起来 */
+	i2c_set_clientdata(client, indio_dev);
 		
-	/* 初始化regmap_config设置 */
-	dev->regmap_config.reg_bits = 8;		/* 寄存器长度8bit */
-	dev->regmap_config.val_bits = 8;		/* 值长度8bit */
+	/* 初始化 regmap 配置 */
+	dev->regmap_config.reg_bits = 8;		
+	dev->regmap_config.val_bits = 8;		
 
-	/* 初始化IIC接口的regmap */
+	/* 初始化 I2C 总线接口上的 regmap，屏蔽底层协议栈的复杂数据包填充 */
 	dev->regmap = regmap_init_i2c(client, &dev->regmap_config);
 	if (IS_ERR(dev->regmap)) {
 		ret = PTR_ERR(dev->regmap);
@@ -397,46 +418,48 @@ static int ap3216c_probe(struct i2c_client *client, const struct i2c_device_id *
 
 	mutex_init(&dev->lock);	
 
-	/* 4、iio_dev的其他成员变量 */
-	indio_dev->dev.parent = &client->dev;
-	indio_dev->info = &ap3216c_info;
-	indio_dev->name = AP3216C_NAME;	
-	indio_dev->modes = INDIO_DIRECT_MODE;	/* 直接模式，提供sysfs接口 */
-	indio_dev->channels = ap3216c_channels;
-	indio_dev->num_channels = ARRAY_SIZE(ap3216c_channels);
-	indio_dev->available_scan_masks = ap3216c_scan_masks;
+	/* 🔑 步骤 3：填充 IIO 核心属性 */
+	indio_dev->dev.parent = &client->dev;			/* 指定父设备对象 */
+	indio_dev->info = &ap3216c_info;				/* 绑定操作回调结构体 */
+	indio_dev->name = AP3216C_NAME;					/* 设备名称 */
+	indio_dev->modes = INDIO_DIRECT_MODE;			/* 直接读取 sysfs 文件模式 */
+	indio_dev->channels = ap3216c_channels;			/* 绑定通道映射表 */
+	indio_dev->num_channels = ARRAY_SIZE(ap3216c_channels); /* 通道数量 */
+	indio_dev->available_scan_masks = ap3216c_scan_masks;   /* 可用的扫描通道掩码 */
 
-	/* 5、注册iio_dev */
+	/* 🔑 步骤 4：向内核注册 IIO 设备 */
 	ret = iio_device_register(indio_dev);
 	if (ret < 0) {
 		dev_err(&client->dev, "iio_device_register failed\n");
 		goto err_iio_register;
 	}
 
-	ap3216c_reginit(dev); /* 初始化ap3216c */
+	/* 初始化 AP3216C 寄存器状态 */
+	ap3216c_reginit(dev); 
 	return 0;
 
 err_iio_register:
 err_regmap_init:
+	/* 注销未成功注册的 IIO 设备 */
 	iio_device_unregister(indio_dev);
 	return ret;
 }
 
 /*
- * @description     : i2c驱动的remove函数，移除i2c驱动的时候此函数会执行
- * @param - client 	: i2c设备
- * @return          : 0，成功;其他负值,失败
+ * @description     : i2c 驱动移除注销函数
  */
 static int ap3216c_remove(struct i2c_client *client)
 {
+	/* 从 I2C 客户端获取对应的 IIO 设备对象 */
 	struct iio_dev *indio_dev = i2c_get_clientdata(client);
 	struct ap3216c_dev *dev;
 	
 	dev = iio_priv(indio_dev);
 
-	/* 1、释放regmap */
+	/* 1、销毁并释放 regmap */
 	regmap_exit(dev->regmap);
-	/* 2、注销IIO */
+	
+	/* 2、注销 IIO 设备 */
 	iio_device_unregister(indio_dev);
 	return 0;
 }
@@ -453,7 +476,7 @@ static const struct of_device_id ap3216c_of_match[] = {
 	{ /* Sentinel */ }
 };
 
-/* i2c驱动结构体 */	
+/* I2C 驱动结构体 */	
 static struct i2c_driver ap3216c_driver = {
 	.probe = ap3216c_probe,
 	.remove = ap3216c_remove,
@@ -467,28 +490,21 @@ static struct i2c_driver ap3216c_driver = {
 		   
 /*
  * @description	: 驱动入口函数
- * @param 		: 无
- * @return 		: 无
  */
 static int __init ap3216c_init(void)
 {
 	int ret = 0;
-
 	ret = i2c_add_driver(&ap3216c_driver);
 	return ret;
 }
 
 /*
  * @description	: 驱动出口函数
- * @param 		: 无
- * @return 		: 无
  */
 static void __exit ap3216c_exit(void)
 {
 	i2c_del_driver(&ap3216c_driver);
 }
-
-/* module_i2c_driver(ap3216c_driver) */
 
 module_init(ap3216c_init);
 module_exit(ap3216c_exit);
